@@ -1610,10 +1610,97 @@ function colLetter(i){
    底表文件常带一张几千行的公式汇总表，全量解析会白花一倍时间。
    cp: 936 = 老格式(Excel 2.x/BIFF2-5)无码页信息时按 GBK 解码中文（ERP 假编码导出常见） */
 function readWorkbook(buf, cp){
-  return XLSX.read(buf, {type:'array', bookSheets:true, codepage: cp});
+  return wbRead(buf, {type:'array', bookSheets:true, codepage: cp});
 }
 function readSheet(buf, name, cp){
-  return XLSX.read(buf, {type:'array', cellDates:false, cellStyles:false, sheets:[name], codepage: cp});
+  return wbRead(buf, {type:'array', cellDates:false, cellStyles:false, sheets:[name], codepage: cp});
+}
+/* ---------- BIFF2（Excel 2.x / 老 ERP 裸流）自解析 ----------
+   问题（2026-12-18，洛拉底表实测）：药房 ERP 导出的部分 .xls 其实是 Excel 2.0 的老二进制流
+   （文件头 09 00 04 00 02 00 10 00），没有 OLE 容器、单元格全是文本、中文按 GBK 存。
+   这份单文件版 SheetJS 0.18.5 没打包 cptable，BIFF2/BIFF5 的单位节字符串只能按 Latin-1 解，
+   中文表头全变乱码 → 必需列匹配不上 → 提示"没有符合底表格式的工作表"（codepage:936 重试也无效，
+   因为 codepage 选项同样依赖 cptable）。这里自己做一层极简解析：按 BIFF2 记录逐条扫，
+   字符用浏览器内置 TextDecoder('gbk') 解码（不依赖 cptable），结果拼成标准工作表对象交回上层，
+   后续表头匹配 / 计算引擎 / 导出逻辑一行都不用改。 */
+function asU8(d){
+  if (!d) return null;
+  if (d instanceof Uint8Array) return d;
+  if (typeof ArrayBuffer !== 'undefined' && d instanceof ArrayBuffer) return new Uint8Array(d);
+  if (d.buffer instanceof ArrayBuffer && typeof d.length === 'number') return new Uint8Array(d.buffer, d.byteOffset || 0, d.length);
+  return null;
+}
+function isBiff2(u8){
+  return !!u8 && u8.length > 8 && u8[0] === 0x09 && u8[1] === 0x00 &&
+         u8[2] === 0x04 && u8[3] === 0x00 && u8[4] === 0x02 && u8[5] === 0x00;
+}
+function biff2Decoder(){
+  try { return new TextDecoder('gbk'); } catch(e){}
+  try { return new TextDecoder('gb18030'); } catch(e){}
+  return null;
+}
+function biff2Workbook(u8){
+  var dec = biff2Decoder();
+  function txt(a, b){
+    var sl = u8.subarray(a, b);
+    if (dec) return dec.decode(sl);
+    var s = '';
+    for (var i = 0; i < sl.length; i++) s += String.fromCharCode(sl[i]);
+    return s;
+  }
+  function newSheet(){ return { name: 'Sheet' + (sheets.length + 1), cells: {}, maxR: -1, maxC: -1 }; }
+  var sheets = [], cur = null, pos = 0, n = u8.length;
+  while (pos + 4 <= n){
+    var t = u8[pos] | (u8[pos + 1] << 8), l = u8[pos + 2] | (u8[pos + 3] << 8);
+    var s = pos + 4, e = s + l;
+    if (e > n) break;
+    if (t === 0x0009){ cur = newSheet(); }                        // BOF
+    else if (t === 0x000A){ if (cur){ sheets.push(cur); cur = null; } }   // EOF
+    else if (cur){
+      var rw, cl, v = null;
+      if (t === 0x0004 && l >= 8){                                // LABEL: rw,col,ixfe(3),cch(1),字符
+        rw = u8[s] | (u8[s + 1] << 8); cl = u8[s + 2] | (u8[s + 3] << 8);
+        v = txt(s + 8, Math.min(s + 8 + u8[s + 7], e));
+      } else if (t === 0x0003 && l >= 15){                        // NUMBER: rw,col,ixfe(3),double(8)
+        rw = u8[s] | (u8[s + 1] << 8); cl = u8[s + 2] | (u8[s + 3] << 8);
+        v = new DataView(u8.buffer, u8.byteOffset + s + 7, 8).getFloat64(0, true);
+      } else if (t === 0x0002 && l >= 9){                         // INTEGER: rw,col,ixfe(3),uint16
+        rw = u8[s] | (u8[s + 1] << 8); cl = u8[s + 2] | (u8[s + 3] << 8);
+        v = u8[s + 7] | (u8[s + 8] << 8);
+      }
+      if (v !== null && v !== undefined){
+        cur.cells[rw + ',' + cl] = v;
+        if (rw > cur.maxR) cur.maxR = rw;
+        if (cl > cur.maxC) cur.maxC = cl;
+      }
+    }
+    pos = e;
+  }
+  if (cur) sheets.push(cur);
+  if (!sheets.length) sheets.push(newSheet());
+  var wb = { SheetNames: [], Sheets: {} };
+  sheets.forEach(function(sh){
+    var aoa = [];
+    for (var r = 0; r <= sh.maxR; r++){
+      var row = [];
+      for (var c = 0; c <= sh.maxC; c++){
+        var cv = sh.cells[r + ',' + c];
+        row.push(cv === undefined ? null : cv);
+      }
+      aoa.push(row);
+    }
+    wb.SheetNames.push(sh.name);
+    wb.Sheets[sh.name] = XLSX.utils.aoa_to_sheet(aoa);
+  });
+  return wb;
+}
+/* 统一读取入口：BIFF2 优先走自解析（SheetJS 会把中文解成乱码），其余交回 SheetJS */
+function wbRead(data, opts){
+  var u8 = asU8(data);
+  if (isBiff2(u8)){
+    try { return biff2Workbook(u8); } catch(e){ /* 兜底解析失败再退回原库 */ }
+  }
+  return XLSX.read(data, opts);
 }
 function sheetToRows(ws){
   var aoa = XLSX.utils.sheet_to_json(ws, {header:1, raw:true, defval:null, blankrows:true});
@@ -2530,7 +2617,7 @@ function importFollow(file){
     /* 按数组解析（不用对象模式：导出表存在重名列「备注」，对象模式后列会被前列吞掉），
        重名列值合并为一个字段（「；」连接） */
     function parseAll(cp){
-      var wb = XLSX.read(new Uint8Array(ev.target.result), { type: 'array', cellDates: true, codepage: cp });
+      var wb = wbRead(new Uint8Array(ev.target.result), { type: 'array', cellDates: true, codepage: cp });
       var grid = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
       var hdr = grid.length ? grid[0].map(function(h){ return String(h == null ? '' : h).trim(); }) : [];
       var colMap = {}, headerOrder = [];
@@ -3399,7 +3486,7 @@ window.addEventListener('drop', function(e){
    否则走销售底表流程。销售表无「联系电话/产品」列（是会员电话/商品名称），不会误判。
    老格式（Excel 2.x/BIFF2-5）解析失败时按文件名含「随访」兜底。 */
 function sniffIsFollow(buf){
-  var wb = XLSX.read(buf, { type: 'array', cellDates: true });
+  var wb = wbRead(buf, { type: 'array', cellDates: true });
   var sh = wb.Sheets[wb.SheetNames[0]];
   var grid = XLSX.utils.sheet_to_json(sh, { header: 1, defval: '' });
   var hdr = (grid[0] || []).map(function(h){ return String(h == null ? '' : h).trim(); });
@@ -4270,11 +4357,12 @@ renderColSet();
 
 /* ---------- 更新公告（换版本号即重新弹出；✕ 后本版本不再提示） ---------- */
 var NOTICE = {
-  ver: 'v20261009',
-  date: '2026-10-09',
-  sum: '新增博瑞纳「脱落与召回」专项：专用口径 + 可召回/成功召回两份明细',
+  ver: 'v20261218',
+  date: '2026-12-18',
+  sum: '修复老格式 .xls（Excel 2.x 二进制流）导不进来的问题：中文表头不再变乱码',
   items: [
-    '🧩 <b>博瑞纳脱落与召回专项</b>：博瑞纳品种下，整体小结头部出现「🧩 脱落召回专项」入口按钮，点击弹出专项弹窗。<b>注意：博瑞纳的「脱落」口径与其他品种不同</b>——连续未购药满 2 个月且不超过 6 个月才算脱落（其他品种是过期 30 天即脱落），超过 6 个月不在召回范围。弹窗含两份明细：①当前脱落可召回名单（含未购药时长，便于跟进）②成功召回名单（脱落后再次购药 ≥1 次，含召回时间与召回后购药情况）。数据随底表导入实时重算，脱敏开关全程生效'
+    '🧩 <b>老格式 .xls 兼容</b>：部分药房 ERP 导出的「Excel」其实是 Excel 2.0 的老二进制流（文件头 <code>09 00 04 00 02 00</code>），这类文件以前会提示「这个文件里没有找到符合底表格式的工作表」——原因是解析库没带 GBK 编码表，中文表头被解成乱码，销售时间／销售数量／会员电话／开票抬头四列都对不上。<br>现在这类文件改由内置解析器处理，中文按 GBK 正确解码，表头自动匹配 23 个字段，导入后与其他底表完全一致（含合计行自动剔除，会列在建档异常里）。',
+    '🧩 <b>博瑞纳脱落与召回专项</b>（v20261009 已上线）：博瑞纳品种下，整体小结头部出现「🧩 脱落召回专项」入口按钮，<b>博瑞纳的「脱落」口径与其他品种不同</b>——连续未购药满 2 个月且不超过 6 个月才算脱落，超过 6 个月不在召回范围。'
   ]
 };
 (function(){
@@ -4318,17 +4406,19 @@ bootstrapPids(function(){
 /* ---------- 新手引导：真实界面聚光灯式高亮讲解（2026-09-18 用户需求：教程要结合原网页讲） ---------- */
 var TOUR_FLAG = 'patient_workbench_tour_done_v1';
 var TOUR = [
-  { t: '欢迎来到「销售患者工作台」', d: '用 1 分钟带你认识界面上每个有用的部分。随时可点「跳过教程」退出；以后想再看，点顶部的「? 新手引导」按钮即可。', sel: null },
-  { t: '品种切换', d: '点这里可以在不同药品之间切换，每个品种的患者名单各自独立。框里支持直接打字搜索，不用一个个翻。', sel: function(){ var s = document.querySelector('#prodSel'); return s ? (s.closest('.ssel') || s.closest('.sw') || s) : null; } },
-  { t: '搜索框', d: '输入姓名 / 电话 / 医生 / 医院快速找患者。开了脱敏也能搜：直接输「张*」这样的打码形式就行。', sel: '#q' },
-  { t: '脱敏开关', d: '给别人看屏幕、发截图之前先打开它：姓名电话全部打码，导出 Excel 也会同步打码。', sel: function(){ var m = document.querySelector('#mask'); return m ? (m.closest('label') || m) : null; } },
-  { t: '筛选区', d: '状态、药房、医院、购药日期等条件可以叠加使用。比如「某药房 + 断药预警」= 这家店里快断药、要联系回购的人。', sel: '#fStatus' },
-  { t: '统计卡', d: '在治 / 断药预警 / 脱落人数一眼看清。点卡片可以直接筛出对应的那批患者。', sel: '#kpis' },
-  { t: '患者明细表', d: '一行一位患者。部分格子可以直接点击填写：临床诊断、备注、预计下次购药日期、用药周期——填完自动保存，填错了点「撤回」。', sel: '#tb' },
-  { t: '列设置', d: '表格太宽？点「列设置 ▾」自由勾选想看的列：用不到的随访列、支付方式等都可以关掉，选择会自动记住，下次打开还是你的配置。', sel: function(){ var el = document.querySelector('#colSetD'); return el || null; } },
-  { t: '整体小结', d: '下面的蓝色数字全部可以点击：弹出这个指标的患者明细，还能一键导出名单；点「周期」的日历按钮，第 1 次点击选开始、第 2 次点击选结束日期，也能用上周/本周/下周快捷切换。导入数据后这里才有统计。', sel: '#sumCard' },
-  { t: '导出 Excel', d: '最后一步：点「导出 Excel」，把当前患者的用药信息（购药时间/数量、理论下次购药、存续状态、诊断、备注等）导成表格留档或发给药师。姓名/电话跟随脱敏开关，发出去之前记得先开脱敏。', sel: function(){ var el = document.querySelector('#btnCsv'); return el || null; } },
-  { t: '完成！', d: '点「导入新数据」选择药房系统的销售 Excel，就能开始用了。更详细的图文教程，见配套的「工作台使用教程.html」。', sel: null }
+  { t: '欢迎来到「销售患者工作台」', d: '一分钟带你认识界面，随时可跳过；以后点明细表下方工具条的「? 新手引导」随时重看。', sel: null },
+  { t: '品种切换', d: '不同药品各自独立名单，点开可直接打字搜索。', sel: function(){ var s = document.querySelector('#prodSel'); return s ? (s.closest('.ssel') || s.closest('.sw') || s) : null; } },
+  { t: '搜索框', d: '按姓名 / 电话 / 医生 / 医院找患者；脱敏开启时用打码形式（如「张*」）也能搜。', sel: '#q' },
+  { t: '脱敏开关', d: '给别人看之前先打开：姓名 / 电话 / 医生打码，导出和快照同步。', sel: function(){ var m = document.querySelector('#mask'); return m ? (m.closest('label') || m) : null; } },
+  { t: '筛选区', d: '三行三职责：基础筛选、日期范围（设了会高亮）、操作按钮。条件可叠加，筛出 0 人看右侧提示。辉瑞场景勾「仅项目药房」只看项目门店。', sel: '#fStatus' },
+  { t: '统计卡', d: '在治 / 预警 / 脱落人数，点卡片直接筛出这批患者。', sel: '#kpis' },
+  { t: '患者明细表', d: '点患者姓名看全部购药记录；诊断、备注等格子可直接点填，自动保存。', sel: '#tb' },
+  { t: '列设置', d: '勾掉用不到的列，配置自动记住。', sel: function(){ var el = document.querySelector('#colSetD'); return el || null; } },
+  { t: '整体小结', d: '蓝色数字点击看明细、可导出名单；「周期」支持日历选区间或上周/本周/下周快捷切换。', sel: '#sumCard' },
+  { t: '脱落召回专项（博瑞纳）', d: '博瑞纳专用：未购 2~6 个完整自然月算脱落。入口看可召回 / 成功召回名单，支持药房筛选和导出。', sel: '#btnRcEntry' },
+  { t: '导出 Excel', d: '导出完整患者档案（含随访数据），跟随脱敏开关——发出去之前先脱敏。', sel: function(){ var el = document.querySelector('#btnCsv'); return el || null; } },
+  { t: '快照分享', d: '生成只读网页发同事：双击即看，不需要装任何东西。', sel: '#btnSnap' },
+  { t: '完成！', d: '点「导入新数据」选择销售 Excel 开始使用。更多说明见「工作台使用教程.html」（以页面实际界面为准）。', sel: null }
 ];
 var tourI = 0;
 function tourVisible(el){
@@ -4352,9 +4442,15 @@ function renderTour(){
   document.getElementById('tourText').textContent = st.d;
   document.getElementById('tourPrev').disabled = tourI === 0;
   document.getElementById('tourNext').textContent = tourI === TOUR.length - 1 ? '完成' : '下一步';
+  if (el){ try { el.scrollIntoView({ block: 'center' }); } catch(e){} }
+  tourPosition();
+}
+/* 磁吸定位（2026-11-26）：高亮框与讲解卡实时贴住目标元素——
+   页面滚动（含明细表内层滚动，capture 捕获）或窗口缩放时重新计算位置，高亮不再脱靶 */
+function tourPosition(){
+  var el = tourTarget(TOUR[tourI]);
   var hl = document.getElementById('tourHl'), card = document.getElementById('tourCard');
   if (el){
-    try { el.scrollIntoView({ block: 'center' }); } catch(e){}
     var r = el.getBoundingClientRect();
     hl.style.display = 'block';
     hl.style.left = (r.left - 6) + 'px'; hl.style.top = (r.top - 6) + 'px';
@@ -4369,6 +4465,14 @@ function renderTour(){
     card.style.transform = 'translate(-50%,-50%)';
   }
 }
+window.addEventListener('scroll', function(){
+  if (document.getElementById('tourOvl').hidden) return;
+  tourPosition();
+}, true);
+window.addEventListener('resize', function(){
+  if (document.getElementById('tourOvl').hidden) return;
+  tourPosition();
+});
 function tourStart(){ tourI = 0; document.getElementById('tourOvl').hidden = false;
   document.getElementById('tourBall').hidden = true;      // 引导进行中隐藏悬浮球
   renderTour();
