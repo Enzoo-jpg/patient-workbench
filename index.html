@@ -1271,14 +1271,17 @@ function applyImport(){
 
   /* 1) 按品种分拣：有商品名称列则逐行识别；无该列则整表按当前品种导入（无法判断只能当当前品种）
      未建档品种不再直接丢弃：按商品名称分组收集，导入完成后弹窗半自动建档 */
-  var batches = {}, unknown = {}, noProdCol = !(ST.fmap && ST.fmap.prodName !== undefined);
+  var batches = {}, unknown = {}, blankRows = [], noProdCol = !(ST.fmap && ST.fmap.prodName !== undefined);
   if (noProdCol){
     batches[ST.pid] = rows;
   } else {
     rows.forEach(function(r){
       var p = classifyRow(r);
       if (!p) {
-        var nm = String(r.prodName || r.invoiceName || '').trim() || '(空白商品名)';
+        /* 没有商品名称的行不是"未建档品种"，而是空行——药房 ERP 导出末尾的「合计/汇总」行最常见。
+           以前它会以「(空白商品名)」出现在建档弹窗里吓人一跳，现在静默跳过，只在提示条里报个数（2026-12-19） */
+        var nm = String(r.prodName || '').trim();
+        if (!nm){ blankRows.push(r); return; }
         (unknown[nm] || (unknown[nm] = [])).push(r);
         return;
       }
@@ -1312,16 +1315,16 @@ function applyImport(){
           alert(ST.importMsg);
           return;
         }
-        applyImportGo(rows, mode, batches, unknown, noProdCol);
+        applyImportGo(rows, mode, batches, unknown, noProdCol, blankRows);
       });
     });
     return;
   }
-  applyImportGo(rows, mode, batches, unknown, noProdCol);
+  applyImportGo(rows, mode, batches, unknown, noProdCol, blankRows);
 }
 
 /* 合并执行（applyImport 预加载完成后调用） */
-function applyImportGo(rows, mode, batches, unknown, noProdCol){
+function applyImportGo(rows, mode, batches, unknown, noProdCol, blankRows){
   /* 最终保险：用户没手动改过模式下拉时，按合并瞬间的真实池量重新推导——
      防止懒加载切换瞬间残留的「全量替换」把大池历史替换掉（2026-09-20） */
   if (!ST.impModeTouched){
@@ -1375,6 +1378,8 @@ function applyImportGo(rows, mode, batches, unknown, noProdCol){
   var unknownCnt = 0, unknownNames = [];
   Object.keys(unknown).forEach(function(nm){ unknownCnt += unknown[nm].length; unknownNames.push(nm); });
   if (unknownCnt) ST.importMsg += '。另有 ' + unknownCnt + ' 行属未建档品种，请在弹窗中确认建档';
+  blankRows = blankRows || [];
+  if (blankRows.length) ST.importMsg += '。另有 ' + blankRows.length + ' 行没有商品名称（药房合计/汇总行），已跳过';
   if (Object.keys(batches).length > 1){
     ST.importMsg += '。可切换到其他品种查看其数据池';
   }
@@ -4357,11 +4362,12 @@ renderColSet();
 
 /* ---------- 更新公告（换版本号即重新弹出；✕ 后本版本不再提示） ---------- */
 var NOTICE = {
-  ver: 'v20261218',
-  date: '2026-12-18',
-  sum: '修复老格式 .xls（Excel 2.x 二进制流）导不进来的问题：中文表头不再变乱码',
+  ver: 'v20261219',
+  date: '2026-12-19',
+  sum: '修复老格式 .xls 导不进来；合计行不再冒充「未建档品种」弹窗',
   items: [
-    '🧩 <b>老格式 .xls 兼容</b>：部分药房 ERP 导出的「Excel」其实是 Excel 2.0 的老二进制流（文件头 <code>09 00 04 00 02 00</code>），这类文件以前会提示「这个文件里没有找到符合底表格式的工作表」——原因是解析库没带 GBK 编码表，中文表头被解成乱码，销售时间／销售数量／会员电话／开票抬头四列都对不上。<br>现在这类文件改由内置解析器处理，中文按 GBK 正确解码，表头自动匹配 23 个字段，导入后与其他底表完全一致（含合计行自动剔除，会列在建档异常里）。',
+    '🧩 <b>老格式 .xls 兼容</b>：部分药房 ERP 导出的「Excel」其实是 Excel 2.0 的老二进制流（文件头 <code>09 00 04 00 02 00</code>），这类文件以前会提示「这个文件里没有找到符合底表格式的工作表」——原因是解析库没带 GBK 编码表，中文表头被解成乱码，销售时间／销售数量／会员电话／开票抬头四列都对不上。<br>现在这类文件改由内置解析器处理，中文按 GBK 正确解码，表头自动匹配 23 个字段，导入后与其他底表完全一致。',
+    '🧩 <b>合计行不再弹「发现未建档品种」</b>：药房 ERP 导出末尾常带一行合计/汇总（没有商品名称），以前会被当成「(空白商品名) 未建档品种」弹窗拦一下。现在这类没有商品名称的行直接跳过，只在导入提示条里报「另有 N 行没有商品名称（药房合计/汇总行），已跳过」；确有商品名称但没建过档的品种，仍会正常弹窗让你确认建档。',
     '🧩 <b>博瑞纳脱落与召回专项</b>（v20261009 已上线）：博瑞纳品种下，整体小结头部出现「🧩 脱落召回专项」入口按钮，<b>博瑞纳的「脱落」口径与其他品种不同</b>——连续未购药满 2 个月且不超过 6 个月才算脱落，超过 6 个月不在召回范围。'
   ]
 };
